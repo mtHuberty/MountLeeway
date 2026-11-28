@@ -1,0 +1,111 @@
+name: Build and release
+
+on:
+  push:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Version
+        id: ver
+        run: |
+          BASE=$(sed -nE 's/^## Version:[[:space:]]*([0-9]+\.[0-9]+).*/\1/p' MountLeeway.toc)
+          INTERFACE=$(sed -nE 's/^## Interface:[[:space:]]*([0-9]+).*/\1/p' MountLeeway.toc | head -1)
+          echo "version=${BASE}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          INTERFACES=$(sed -nE 's/^## Interface:[[:space:]]*//p' MountLeeway.toc | head -1 | tr ',' ' ' | xargs)
+          echo "interface=${INTERFACE}" >> "$GITHUB_OUTPUT"
+          echo "interfaces=${INTERFACES}" >> "$GITHUB_OUTPUT"
+
+      - name: Package
+        id: pkg
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          ZIP="MountLeeway-${VERSION}.zip"
+          rm -rf dist && mkdir -p dist/MountLeeway
+          cp MountLeeway.toc MountLeeway.lua README.md dist/MountLeeway/
+          sed -i -E "s/^## Version:.*/## Version: ${VERSION}/" dist/MountLeeway/MountLeeway.toc
+          (cd dist && zip -qr "../${ZIP}" MountLeeway)
+          cat > release.json <<JSON
+          {
+            "releases": [
+              {
+                "name": "MountLeeway",
+                "version": "${VERSION}",
+                "filename": "${ZIP}",
+                "nolib": false,
+                "metadata": [
+                  { "flavor": "forever", "interface": ${{ steps.ver.outputs.interface }} },
+                  { "flavor": "mainline", "interface": ${{ steps.ver.outputs.interface }} },
+                  { "flavor": "classic", "interface": ${{ steps.ver.outputs.interface }} }
+                ]
+              }
+            ]
+          }
+          JSON
+          echo "zip=${ZIP}" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes
+        run: |
+          PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          {
+            echo "Changes:"
+            echo
+            git log --no-merges --format='- %s' ${PREV:+${PREV}..}HEAD
+            echo
+            echo "Install or update with WoWUp: **Get Addons -> Install from URL** -> \`${{ github.server_url }}/${{ github.repository }}\`"
+          } > notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ steps.ver.outputs.version }}" \
+            "${{ steps.pkg.outputs.zip }}" release.json \
+            --title "v${{ steps.ver.outputs.version }}" \
+            --notes-file notes.md \
+            --target "$(git rev-parse HEAD)"
+
+      - name: Upload to CurseForge
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+        run: |
+          PROJECT=$(sed -nE 's/^## X-Curse-Project-ID:[[:space:]]*([0-9]+).*/\1/p' MountLeeway.toc)
+          if [ -z "$CF_API_KEY" ] || [ -z "$PROJECT" ]; then
+            echo "::notice::Skipped the CurseForge upload: it needs the CF_API_KEY secret and '## X-Curse-Project-ID' in the .toc"
+            exit 0
+          fi
+          VERSIONS=$(curl -fsS -H "x-api-token: $CF_API_KEY" https://wow.curseforge.com/api/game/wow/versions)
+          IDS=()
+          for i in ${{ steps.ver.outputs.interfaces }}; do
+            NAME="$((i / 10000)).$((i / 100 % 100)).$((i % 100))"
+            if [ "$i" -ge 16000 ] && [ "$i" -lt 20000 ]; then TYPE=88568; else TYPE=517; fi
+            ID=$(jq -r --arg v "$NAME" --argjson t "$TYPE" \
+              '[.[] | select(.gameVersionTypeID == $t and .name == $v)][0].id // empty' <<< "$VERSIONS")
+            if [ -z "$ID" ]; then
+              echo "::error::CurseForge has no game version ${NAME} for interface ${i}"
+              exit 1
+            fi
+            echo "interface ${i} -> ${NAME} (id ${ID})"
+            IDS+=("$ID")
+          done
+          jq -n --arg name "${{ steps.ver.outputs.version }}" --rawfile changelog notes.md \
+            --argjson ids "$(printf '%s\n' "${IDS[@]}" | jq -s .)" \
+            '{displayName: $name, gameVersions: $ids, releaseType: "release", changelog: $changelog, changelogType: "markdown"}' \
+            > cf.json
+          curl -fsS --retry 3 --retry-delay 10 -H "x-api-token: $CF_API_KEY" \
+            -F "metadata=<cf.json" -F "file=@${{ steps.pkg.outputs.zip }}" \
+            "https://wow.curseforge.com/api/projects/${PROJECT}/upload-file"
