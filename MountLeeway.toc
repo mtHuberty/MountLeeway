@@ -3,6 +3,7 @@
 ## Notes: Extends the mount cast bar so your muscle memory can move before it finishes without canceling.
 ## Author: Matt Huberty
 ## Version: 1.0.0
+## X-Curse-Project-ID: 1836774
 ## SavedVariables: MountLeewayDB
 
 MountLeeway.lua
